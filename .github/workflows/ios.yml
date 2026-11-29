@@ -1,0 +1,44 @@
+name: build-ipa
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project YktCheckin.xcodeproj \
+            -scheme YktCheckin \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tail -40
+
+      - name: Package ipa
+        shell: bash
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Release-iphoneos/YktCheckin.app out/Payload/
+          cd out && zip -qry ykt-checkin.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ykt-checkin-ipa
+          path: out/ykt-checkin.ipa
+          if-no-files-found: error
