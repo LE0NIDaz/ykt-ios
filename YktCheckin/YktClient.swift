@@ -1,7 +1,7 @@
 import Foundation
 
 struct YktLesson: Identifiable, Hashable {
-    let id: String        // lessonId
+    let id: String
     let courseId: String
     let name: String
 }
@@ -25,7 +25,6 @@ struct YktLocation {
     var centerLat: Double?
     var centerLng: Double?
     var address = ""
-    var raw: [String: Any] = [:]
 }
 
 enum YktError: LocalizedError {
@@ -54,7 +53,9 @@ enum YktError: LocalizedError {
     }
 }
 
-/// 雨课堂 HTTP 客户端：原生登录（二维码/账号密码/短信/Cookie），Cookie 存 Keychain。
+/// 雨课堂 HTTP 客户端：原生登录（二维码/账号密码/短信/Cookie）。
+/// Cookie 用 URLSession 的 Cookie 存储（和 OkHttp 一样会自动带 Cookie 头），
+/// 同时把 sessionid 写进 Keychain，重启后重新灌回 Cookie 存储。
 final class YktClient {
     static let services: [(name: String, host: String)] = [
         ("雨课堂", "www.yuketang.cn"),
@@ -74,12 +75,14 @@ final class YktClient {
         self.host = host
         self.state = YktSession(host: host)
         let config = URLSessionConfiguration.default
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 25
+        config.httpCookieStorage = HTTPCookieStorage.shared
+        config.httpShouldSetCookies = true
+        config.httpCookieAcceptPolicy = .always
+        config.timeoutIntervalForRequest = 45
         config.timeoutIntervalForResource = 60
         session = URLSession(configuration: config)
         restore()
+        installCookies()
     }
 
     var isLoggedIn: Bool { !state.sessionid.isEmpty }
@@ -94,7 +97,7 @@ final class YktClient {
         return fresh
     }
 
-    // MARK: - 会话持久化
+    // MARK: - 会话
 
     private func restore() {
         guard let raw = Keychain.get(storageKey),
@@ -110,18 +113,67 @@ final class YktClient {
         Keychain.set(raw, for: storageKey)
     }
 
+    /// 把 Keychain 里的会话灌回 URLSession 的 Cookie 存储。
+    private func installCookies() {
+        guard !state.sessionid.isEmpty else { return }
+        var pairs: [(String, String)] = [("sessionid", state.sessionid)]
+        if let csrf = state.csrftoken, !csrf.isEmpty { pairs.append(("csrftoken", csrf)) }
+        for (name, value) in pairs {
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: host,
+                .path: "/",
+                .secure: true,
+                .expires: Date().addingTimeInterval(60 * 60 * 24 * 30)
+            ]
+            properties[.discard] = "FALSE"
+            if let cookie = HTTPCookie(properties: properties) {
+                HTTPCookieStorage.shared.setCookie(cookie)
+            }
+        }
+    }
+
+    /// 服务端 Set-Cookie 之后，把 Cookie 存储里的值同步回 state 并持久化。
+    private func syncCookies(from url: URL?) {
+        guard let url, let cookies = HTTPCookieStorage.shared.cookies(for: url) else { return }
+        var changed = false
+        for cookie in cookies {
+            switch cookie.name {
+            case "sessionid":
+                if state.sessionid != cookie.value {
+                    state.sessionid = cookie.value
+                    changed = true
+                }
+            case "csrftoken":
+                if state.csrftoken != cookie.value {
+                    state.csrftoken = cookie.value
+                    changed = true
+                }
+            default:
+                break
+            }
+        }
+        if changed {
+            log("   会话 Cookie 已更新（\(cookies.count) 个）")
+            if !state.sessionid.isEmpty { persist() }
+        }
+    }
+
     func logout() {
         state = YktSession(host: host)
         bearer = nil
         lessonId = nil
         Keychain.remove(storageKey)
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] where cookie.domain.contains("yuketang.cn") {
+            HTTPCookieStorage.shared.deleteCookie(cookie)
+        }
     }
 
     func log(_ line: String) { onLog?(line) }
 
     // MARK: - 登录
 
-    /// 二维码登录第一步：拿 token 和二维码内容。
     func startQr() async throws -> (token: String, content: String?, image: String?) {
         let (json, _) = try await call("/api/v3/user/login/pre-info")
         guard let data = json["data"] as? [String: Any],
@@ -131,10 +183,10 @@ final class YktClient {
         return (token, text(data["qrContent"]), text(data["qrImage"]))
     }
 
-    /// 等待扫码授权；服务端超时返回 50001，调用方应换一张新码。
+    /// 等待扫码授权。服务端没扫时返回 50001（等待中），调用方应继续用同一个 token 轮询。
     func waitQr(token: String) async throws {
-        let (_, _) = try await call("/api/v3/user/login", method: "POST",
-                                    body: ["token": token], timeout: 35)
+        _ = try await call("/api/v3/user/login", method: "POST",
+                           body: ["token": token], timeout: 45)
     }
 
     func loginPassword(account: String, password: String, proof: YktProof) async throws {
@@ -168,7 +220,7 @@ final class YktClient {
         ])
     }
 
-    /// 粘贴 Cookie（`a=b; c=d`）登录，只取 sessionid / csrftoken。
+    /// 粘贴 Cookie 登录：只取 sessionid / csrftoken，并灌进 Cookie 存储。
     func loginCookie(_ raw: String) async throws {
         var found: [String: String] = [:]
         for part in raw.split(separator: ";") {
@@ -181,6 +233,7 @@ final class YktClient {
         }
         state.sessionid = sid
         state.csrftoken = found["csrftoken"]
+        installCookies()
         log("已写入 sessionid=\(sid.prefix(6))…")
     }
 
@@ -190,8 +243,6 @@ final class YktClient {
         guard let data = json["data"] as? [String: Any],
               let profile = data["user_profile"] as? [String: Any],
               let uid = text(profile["user_id"]) else {
-            state.sessionid = ""
-            Keychain.remove(storageKey)
             throw YktError.api(401, "登录态无效，请重新登录")
         }
         state.uid = uid
@@ -223,18 +274,16 @@ final class YktClient {
         if let auth = http.value(forHTTPHeaderField: "set-auth"), !auth.isEmpty {
             bearer = auth.replacingOccurrences(of: "Bearer ", with: "",
                                                options: [.caseInsensitive, .anchored])
-            log("拿到课堂凭证 Bearer=\(bearer?.prefix(6) ?? "")…")
+            log("拿到课堂凭证")
         }
         lessonId = lesson
-        let token = text(data["lessonToken"]) ?? ""
-        return token
+        return text(data["lessonToken"]) ?? ""
     }
 
     func locationInfo() async throws -> YktLocation {
         let (json, _) = try await call("/api/v3/lesson/location-checkin/eligibility", classroom: true)
         let data = json["data"] as? [String: Any] ?? [:]
         var info = YktLocation()
-        info.raw = data
         info.signed = (data["signed"] as? Bool) ?? false
         info.required = (data["needLocationSignIn"] as? Bool) ?? false
         info.centerLat = (data["centerLat"] as? NSNumber)?.doubleValue
@@ -260,9 +309,9 @@ final class YktClient {
         log("→ \(method) \(path)")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw YktError.malformed("响应无效") }
-        absorbCookies(http, url: request.url)
+        syncCookies(from: request.url)
         guard (200..<300).contains(http.statusCode) else {
-            log("← \(http.statusCode) \(path) 请求被拒绝")
+            log("← \(http.statusCode) \(path)")
             throw YktError.http(http.statusCode)
         }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -313,27 +362,6 @@ final class YktClient {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         return request
-    }
-
-    private func absorbCookies(_ http: HTTPURLResponse, url: URL?) {
-        guard let url else { return }
-        var fields: [String: String] = [:]
-        for (key, value) in http.allHeaderFields {
-            if let key = key as? String, let value = value as? String { fields[key] = value }
-        }
-        guard !fields.isEmpty else { return }
-        for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: url) {
-            switch cookie.name {
-            case "sessionid":
-                state.sessionid = cookie.value
-                log("   收到 sessionid")
-            case "csrftoken":
-                state.csrftoken = cookie.value
-                log("   收到 csrftoken")
-            default:
-                break
-            }
-        }
     }
 
     private static let userAgent =

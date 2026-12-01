@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @MainActor
 final class LoginModel: ObservableObject {
@@ -10,12 +11,14 @@ final class LoginModel: ObservableObject {
         var id: String { rawValue }
     }
 
-    @Published var method: Method = .qr
+    @Published var method: Method = .qr {
+        didSet { if method != .qr { qrTask?.cancel(); qrTask = nil } }
+    }
     @Published var account = ""
     @Published var password = ""
     @Published var code = ""
     @Published var cookie = ""
-    @Published var status = ""
+    @Published var status = "正在获取二维码…"
     @Published var busy = false
     @Published var qrImage: UIImage?
     @Published var finished = false
@@ -24,49 +27,87 @@ final class LoginModel: ObservableObject {
     let client: YktClient
     private var proofContinuation: CheckedContinuation<YktProof, Error>?
     private var qrTask: Task<Void, Never>?
+    private var qrToken: String?
     private var pendingProof: YktProof?
+    private var polling = false
 
     init(client: YktClient) {
         self.client = client
         beginQr()
     }
 
+    // MARK: - 二维码
+
     func beginQr() {
         qrTask?.cancel()
         qrTask = Task { [weak self] in
-            guard let self else { return }
-            await self.runQr()
+            await self?.fetchQr()
         }
     }
 
-    private func runQr() async {
-        busy = true
-        defer { busy = false }
+    private func fetchQr() async {
+        qrImage = nil
         status = "正在获取二维码…"
-        var round = 0
-        while !Task.isCancelled && round < 20 {
-            round += 1
+        do {
+            let start = try await client.startQr()
+            qrToken = start.token
+            qrImage = start.content.flatMap { QRCode.image($0) }
+            status = "用微信扫码授权（二维码失效前会一直等）"
+            await poll()
+        } catch {
+            status = "获取二维码失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 用同一个 token 反复轮询：扫码后服务端返回 0 才算成功，其他错误都继续等。
+    private func poll() async {
+        guard let token = qrToken, !polling else { return }
+        polling = true
+        defer { polling = false }
+        var pending = 0
+        while !Task.isCancelled && !finished {
             do {
-                let start = try await client.startQr()
-                qrImage = start.content.flatMap { QRCode.image($0) }
-                status = "用微信或雨课堂扫码授权（二维码约 2 分钟有效）"
-                try await client.waitQr(token: start.token)
+                try await client.waitQr(token: token)
+            } catch {
+                if Task.isCancelled { return }
+                let code = (error as? YktError)?.code ?? 0
+                if code == 50070 || code == 51203 {
+                    status = "二维码已失效，点「刷新二维码」"
+                    return
+                }
+                if code == 50001 {
+                    pending += 1
+                    status = "等待扫码中…（第 \(pending) 次）"
+                } else {
+                    pending += 1
+                    status = "等待扫码中，网络有点抖…（\(error.localizedDescription)）"
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+                if pending > 150 {
+                    status = "等了太久，点「刷新二维码」重试"
+                    return
+                }
+                continue
+            }
+            do {
                 try await client.loadProfile()
                 status = "登录成功：\(client.displayName)"
                 finished = true
-                return
             } catch {
-                if Task.isCancelled { return }
-                if (error as? YktError)?.code == 50001 {
-                    status = "二维码过期，正在换一张新的…"
-                    continue
-                }
-                status = "二维码登录失败：\(error.localizedDescription)"
-                return
+                status = "扫码成功但取资料失败：\(error.localizedDescription)"
             }
+            return
         }
-        status = "二维码多次超时，点「刷新二维码」重试"
     }
+
+    /// 从后台切回来时补一次轮询（扫码时切去微信，App 会被挂起）。
+    func resume() {
+        guard !finished, qrToken != nil, !polling else { return }
+        qrTask?.cancel()
+        qrTask = Task { [weak self] in await self?.poll() }
+    }
+
+    // MARK: - 账号密码 / 短信 / Cookie
 
     func loginWithPassword() {
         let name = account.trimmingCharacters(in: .whitespaces)
@@ -109,7 +150,7 @@ final class LoginModel: ObservableObject {
                     proof = pendingProof
                 } else {
                     status = "正在打开官方安全验证…"
-                    proof = try await self.requestProof()
+                    proof = try await requestProof()
                 }
                 status = "正在登录…"
                 try await client.loginSms(phone: phone, code: code, proof: proof)
@@ -183,6 +224,7 @@ final class LoginModel: ObservableObject {
 struct LoginView: View {
     @StateObject private var model: LoginModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     let onFinished: () -> Void
 
     init(client: YktClient, onFinished: @escaping () -> Void) {
@@ -200,9 +242,6 @@ struct LoginView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .onChange(of: model.method) { value in
-                        if value == .qr { model.beginQr() }
-                    }
                 }
 
                 switch model.method {
@@ -211,9 +250,8 @@ struct LoginView: View {
                         QRCodeView(image: model.qrImage)
                             .frame(maxWidth: .infinity)
                         Button("刷新二维码") { model.beginQr() }
-                            .disabled(model.busy)
                     } footer: {
-                        Text("用另一台设备的微信或雨课堂扫码；只有一台手机时，点「保存到相册」，再用微信扫一扫从相册选码。")
+                        Text("只有一台手机时：先「保存到相册」，再用微信扫一扫 → 右上角相册 → 选这张码。扫码期间可以切到微信，回来会自动继续。")
                     }
                 case .password:
                     Section {
@@ -225,7 +263,7 @@ struct LoginView: View {
                         Button("登录") { model.loginWithPassword() }
                             .disabled(model.busy)
                     } footer: {
-                        Text("登录前会弹出一次官方安全验证（腾讯验证码），这是雨课堂自己要求的。")
+                        Text("登录前会弹一次官方安全验证（腾讯验证码），这是雨课堂要求的。")
                     }
                 case .sms:
                     Section {
@@ -255,15 +293,22 @@ struct LoginView: View {
 
                 if !model.status.isEmpty {
                     Section {
-                        Text(model.status).font(.footnote)
+                        Text(model.status)
+                            .font(.footnote)
+                            .textSelection(.enabled)
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("登录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { hideKeyboard() }
                 }
             }
             .onChange(of: model.finished) { done in
@@ -271,6 +316,9 @@ struct LoginView: View {
                     onFinished()
                     dismiss()
                 }
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { model.resume() }
             }
             .sheet(isPresented: $model.showCaptcha) {
                 NavigationStack {
@@ -283,5 +331,10 @@ struct LoginView: View {
                 }
             }
         }
+    }
+
+    private func hideKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                        to: nil, from: nil, for: nil)
     }
 }

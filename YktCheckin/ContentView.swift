@@ -241,7 +241,17 @@ struct ContentView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("雨课堂签到")
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                        to: nil, from: nil, for: nil)
+                    }
+                }
+            }
             .sheet(isPresented: $model.showLogin) {
                 LoginView(client: model.client) {
                     Task { await model.refresh() }
