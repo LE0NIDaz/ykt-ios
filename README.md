@@ -2,11 +2,14 @@
 
 只做一件事：**远程签到**。没有课件、没有动态、没有 AI 答题。
 
-- 登录：App 内打开雨课堂官方网页登录（账号密码 / 短信 / 扫码都走官方页面），登录态存在 `WKWebsiteDataStore`
-- 签到：读取正在上课的课堂 → 一键 `POST /api/v3/lesson/checkin`
-- 位置签到：可选，填坐标后 `POST /api/v3/lesson/location-checkin/submit`
+- **原生登录**：二维码 / 账号密码 / 短信 / Cookie，四种都在 App 内完成
+- **安全验证**：账号密码和短信登录会先跑一次雨课堂自己的腾讯验证码（App 内 WKWebView，只加载 turing.captcha.qcloud.com）
+- **登录态**：`sessionid` / `csrftoken` 存 Keychain，重启不丢；二维码和登录接口的 `Set-Cookie` 由原生 `URLSession` 直接解析
+- **签到**：`GET /api/v3/classroom/on-lesson` → `POST /api/v3/lesson/checkin`
+- **位置签到**：`eligibility` 拿课堂坐标并自动填入，可改；`submit` 上报坐标（雨课堂只认上报值，不读手机定位）
+- **日志**：每秒级带时间戳、错误标红，一键复制全部
 
-> 登录态只在手机本地；App 不含任何第三方服务器。
+> 登录凭据只存在手机 Keychain；App 不含任何第三方服务器。
 
 ## 一、构建（不需要 Mac）
 
@@ -16,48 +19,42 @@
 2. `xcodebuild` 编一个**未签名**的 `.app`
 3. 打成 `Payload/ykt-checkin.ipa`，作为 artifact 上传
 
-在手机或电脑上：仓库 → **Actions** → 最近的 run → **Artifacts** → 下载 `ykt-checkin-ipa`（是个 zip，解开得到 `.ipa`）。
-
-也可以手动触发：Actions → build-ipa → Run workflow。
+Actions → 最近的 run → **Artifacts** → 下载 `ykt-checkin-ipa`。
 
 ## 二、安装（iOS 27 只能自签）
 
-ipa 是未签名的，必须用签名工具签一次才能装：
+1. 手机装签名工具（轻松签 / ESign / GBox），自己先信任企业证书
+2. 导入 ipa → 选证书 → 签名 → 安装
+3. 掉签后重签覆盖安装即可，**别卸载**（卸载会丢 Keychain 里的登录态）
 
-1. 手机装一个签名工具（轻松签 / ESign / GBox 之类），它自己需要用企业证书装，装完在「设置 → 通用 → VPN与设备管理」信任
-2. 工具里导入 `ykt-checkin.ipa`，选一张可用证书签名，然后安装
-3. 掉签后 App 打不开，重新签一次即可
+## 三、登录与签到
 
-注意：
-
-- 免费证书通常 7 天到 3 个月有效，掉签是常态
-- iOS 27 太新，签名工具对它的支持要看工具版本，装不上先升级工具
-- **别用同一个账号在两地同时签到**，雨课堂会查异常
-
-## 三、使用
-
-1. 打开 App，先选对「雨课堂版本」（雨课堂 / 荷塘 / 长江 / 黄河，用错服务器读不到课堂）
-2. 点「打开雨课堂网页登录」，在网页里登录，完成后点右上「完成」
-3. App 会读到 `sessionid` 并拉出「正在上课」列表
-4. 点对应的「签到」按钮
-5. 需要位置签到时，填坐标后点「提交位置签到」
-
-日志区会显示每一步的结果，出错时把日志发我。
+1. 先选对「雨课堂版本」（雨课堂 / 荷塘 / 长江 / 黄河）
+2. 点「登录」，四种方式任选：
+   - **二维码**：显示二维码，用另一台设备扫码；单机可「保存到相册」后用微信扫一扫从相册选
+   - **账号密码**：先过官方安全验证，再提交
+   - **短信**：过验证 → 发验证码 → 填码登录
+   - **Cookie**：粘贴 `a=b; c=d`，只取 `sessionid` / `csrftoken`
+3. 登录后自动列「正在上课」，点「签到」
+4. 位置签到：先「查询位置签到状态」自动填课堂坐标，再提交
 
 ## 四、已知限制
 
 - 只有签到相关接口；数字签到口令、二维码签到暂未接入
-- 接口地址、请求头来自 Android 版 `ykt_assistant` 的逆向结果，雨课堂改版后可能需要更新
-- 位置签到的坐标服务端不校验（和 Android 版一致），但学校后台可能有自己的异常检测
+- 接口与请求头来自 Android 版 `ykt_assistant` 的逆向结果，雨课堂改版后可能需要更新
+- 需要 `Photo Library` 写入权限（保存二维码用）
 
 ## 五、目录
 
 ```
 YktCheckin/
   App.swift          入口
-  ContentView.swift  界面与操作
-  YktClient.swift    HTTP 封装（会话头、Bearer、签到接口）
-  LoginWeb.swift     WKWebView 登录 + 读取 Cookie
+  ContentView.swift  主界面（课堂、位置签到、日志）
+  LoginView.swift    四种登录方式
+  CaptchaView.swift  官方安全验证（腾讯验证码）
+  QRCode.swift       二维码生成与保存
+  YktClient.swift    HTTP 封装 + Keychain 会话
+  Keychain.swift     会话持久化
 support/Info.plist   由 XcodeGen 生成
 project.yml          XcodeGen 工程描述
 .github/workflows/   云端构建
