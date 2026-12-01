@@ -33,6 +33,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cn.yuketang.tool.checkin
-        MARKETING_VERSION: "0.2.2"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "0.2.3"
+        CURRENT_PROJECT_VERSION: "6"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

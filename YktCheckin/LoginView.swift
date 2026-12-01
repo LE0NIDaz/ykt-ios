@@ -42,78 +42,100 @@ final class LoginModel: ObservableObject {
 
     // MARK: - 二维码
 
+    private enum PollResult { case success, expired, failed }
+
     func beginQr() {
         qrTask?.cancel()
-        qrTask = Task { [weak self] in
-            await self?.fetchQr()
+        qrTask = Task { [weak self] in await self?.runQr() }
+    }
+
+    private func stopQr() {
+        qrTask?.cancel()
+        qrTask = nil
+    }
+
+    /// 一轮：拿一张新码 → 用同一个 token 轮询到成功/过期。
+    /// 服务端用 50001/400 表示这张码已经作废，这时必须换码并明确提示用户扫新的。
+    private func runQr() async {
+        var round = 0
+        while !Task.isCancelled && !finished {
+            round += 1
+            if round > 6 {
+                status = "二维码多次失效，点「刷新二维码」重试"
+                return
+            }
+            status = round == 1 ? "正在获取二维码…" : "上一张已过期，已生成第 \(round) 张，请扫这张"
+            let token: String
+            do {
+                let start = try await client.startQr()
+                token = start.token
+                qrToken = token
+                qrImage = start.content.flatMap { QRCode.image($0) }
+                if round == 1 { status = "用微信扫码授权" }
+            } catch {
+                status = "获取二维码失败：\(error.localizedDescription)"
+                return
+            }
+            switch await pollOnce(token: token) {
+            case .success, .failed:
+                return
+            case .expired:
+                continue
+            }
         }
     }
 
-    private func fetchQr() async {
-        qrImage = nil
-        status = "正在获取二维码…"
-        do {
-            let start = try await client.startQr()
-            qrToken = start.token
-            qrImage = start.content.flatMap { QRCode.image($0) }
-            status = "用微信扫码授权（二维码失效前会一直等）"
-            await poll()
-        } catch {
-            status = "获取二维码失败：\(error.localizedDescription)"
-        }
-    }
-
-    /// 用同一个 token 反复轮询：扫码后服务端返回 0 才算成功，其他错误都继续等。
-    private func poll() async {
-        guard let token = qrToken, !polling else { return }
+    private func pollOnce(token: String) async -> PollResult {
+        guard !polling else { return .failed }
         polling = true
         defer { polling = false }
-        var pending = 0
+        var jitter = 0
         while !Task.isCancelled && !finished {
             do {
                 try await client.waitQr(token: token)
             } catch {
-                if Task.isCancelled { return }
+                if Task.isCancelled { return .failed }
                 let code = (error as? YktError)?.code ?? 0
-                if code == 50070 || code == 51203 {
-                    status = "二维码已失效，点「刷新二维码」"
-                    return
+                if code == 50001 || code == 400 {
+                    return .expired
                 }
-                if code == 50001 {
-                    pending += 1
-                    status = "等待扫码中…（第 \(pending) 次）"
-                } else {
-                    pending += 1
-                    status = "等待扫码中，网络有点抖…（\(error.localizedDescription)）"
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                jitter += 1
+                if jitter > 40 {
+                    status = "网络一直不通，点「刷新二维码」重试"
+                    return .failed
                 }
-                if pending > 150 {
-                    status = "等了太久，点「刷新二维码」重试"
-                    return
-                }
+                status = "等待扫码中…（网络抖动，重试 \(jitter)）"
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
                 continue
             }
             do {
                 try await client.loadProfile()
                 status = "登录成功：\(client.displayName)"
                 finished = true
+                stopQr()
             } catch {
                 status = "扫码成功但取资料失败：\(error.localizedDescription)"
             }
-            return
+            return .success
         }
+        return .failed
     }
 
     /// 从后台切回来时补一次轮询（扫码时切去微信，App 会被挂起）。
-    /// 注意：正在轮询时不要取消旧任务，否则新任务会因为 polling 为真直接退出，导致再也不轮询。
+    /// 关键：不要换码，继续用原来那张码的 token 轮询。
     func resume() {
-        guard !finished else { return }
-        if polling { return }
-        if qrToken == nil {
-            beginQr()
-            return
+        guard !finished, !polling else { return }
+        guard let token = qrToken else { beginQr(); return }
+        qrTask?.cancel()
+        qrTask = Task { [weak self] in
+            guard let self else { return }
+            switch await self.pollOnce(token: token) {
+            case .expired:
+                await self.runQr()
+            default:
+                break
+            }
         }
-        qrTask = Task { [weak self] in await self?.poll() }
     }
 
     func appendDebug(_ line: String) {
@@ -128,6 +150,7 @@ final class LoginModel: ObservableObject {
     // MARK: - 账号密码 / 短信 / Cookie
 
     func loginWithPassword() {
+        stopQr()
         let name = account.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { status = "请填写手机号或邮箱"; return }
         let digits = name.filter { $0.isNumber }
@@ -142,6 +165,7 @@ final class LoginModel: ObservableObject {
     }
 
     func sendCode() {
+        stopQr()
         let phone = account.trimmingCharacters(in: .whitespaces)
         guard phone.count == 11 else { status = "请填写 11 位手机号"; return }
         Task {
@@ -161,6 +185,7 @@ final class LoginModel: ObservableObject {
     }
 
     func loginWithSms() {
+        stopQr()
         let phone = account.trimmingCharacters(in: .whitespaces)
         guard phone.count == 11 else { status = "请填写 11 位手机号"; return }
         guard code.count >= 4 else { status = "请填写短信验证码"; return }
@@ -187,6 +212,7 @@ final class LoginModel: ObservableObject {
     }
 
     func loginWithCookie() {
+        stopQr()
         let raw = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { status = "请粘贴 Cookie"; return }
         Task {
