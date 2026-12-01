@@ -186,7 +186,7 @@ final class YktClient {
     /// 等待扫码授权。服务端没扫时返回 50001（等待中），调用方应继续用同一个 token 轮询。
     func waitQr(token: String) async throws {
         _ = try await call("/api/v3/user/login", method: "POST",
-                           body: ["token": token], timeout: 45)
+                           body: ["token": token], timeout: 12)
     }
 
     func loginPassword(account: String, password: String, proof: YktProof) async throws {
@@ -311,7 +311,9 @@ final class YktClient {
         guard let http = response as? HTTPURLResponse else { throw YktError.malformed("响应无效") }
         syncCookies(from: request.url)
         guard (200..<300).contains(http.statusCode) else {
-            log("← \(http.statusCode) \(path)")
+            let preview = String(data: data.prefix(180), encoding: .utf8)?
+                .replacingOccurrences(of: "\n", with: " ") ?? ""
+            log("← \(http.statusCode) \(preview)")
             throw YktError.http(http.statusCode)
         }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {

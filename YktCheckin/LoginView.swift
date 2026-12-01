@@ -19,6 +19,7 @@ final class LoginModel: ObservableObject {
     @Published var code = ""
     @Published var cookie = ""
     @Published var status = "正在获取二维码…"
+    @Published var debug: [String] = []
     @Published var busy = false
     @Published var qrImage: UIImage?
     @Published var finished = false
@@ -33,6 +34,9 @@ final class LoginModel: ObservableObject {
 
     init(client: YktClient) {
         self.client = client
+        client.onLog = { [weak self] line in
+            Task { @MainActor in self?.appendDebug(line) }
+        }
         beginQr()
     }
 
@@ -101,10 +105,24 @@ final class LoginModel: ObservableObject {
     }
 
     /// 从后台切回来时补一次轮询（扫码时切去微信，App 会被挂起）。
+    /// 注意：正在轮询时不要取消旧任务，否则新任务会因为 polling 为真直接退出，导致再也不轮询。
     func resume() {
-        guard !finished, qrToken != nil, !polling else { return }
-        qrTask?.cancel()
+        guard !finished else { return }
+        if polling { return }
+        if qrToken == nil {
+            beginQr()
+            return
+        }
         qrTask = Task { [weak self] in await self?.poll() }
+    }
+
+    func appendDebug(_ line: String) {
+        debug.append(line)
+        if debug.count > 40 { debug.removeFirst(debug.count - 40) }
+    }
+
+    func copyDebug() {
+        UIPasteboard.general.string = debug.joined(separator: "\n")
     }
 
     // MARK: - 账号密码 / 短信 / Cookie
@@ -112,6 +130,11 @@ final class LoginModel: ObservableObject {
     func loginWithPassword() {
         let name = account.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { status = "请填写手机号或邮箱"; return }
+        let digits = name.filter { $0.isNumber }
+        guard name.contains("@") || digits.count == 11 else {
+            status = "账号要填 11 位手机号，或邮箱（填学号是登不上的）"
+            return
+        }
         guard !password.isEmpty else { status = "请填写密码"; return }
         start { proof in
             try await self.client.loginPassword(account: name, password: self.password, proof: proof)
@@ -296,6 +319,19 @@ struct LoginView: View {
                         Text(model.status)
                             .font(.footnote)
                             .textSelection(.enabled)
+                    }
+                }
+
+                if !model.debug.isEmpty {
+                    Section("请求记录") {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(model.debug.suffix(8).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.caption2.monospaced())
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        Button("复制请求记录") { model.copyDebug() }
                     }
                 }
             }
