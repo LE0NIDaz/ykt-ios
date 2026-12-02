@@ -186,11 +186,12 @@ final class YktClient {
     /// 等待扫码授权。服务端没扫时返回 50001（等待中），调用方应继续用同一个 token 轮询。
     func waitQr(token: String) async throws {
         _ = try await call("/api/v3/user/login", method: "POST",
-                           body: ["token": token], timeout: 12)
+                           body: ["token": token], timeout: 31)
     }
 
     func loginPassword(account: String, password: String, proof: YktProof) async throws {
         let email = account.contains("@")
+        // 与 course_helper 一致：type 默认 2（邮箱），手机号时改成 1
         let body: [String: Any] = [
             "type": email ? 2 : 1,
             "phoneNumber": email ? "" : account,
@@ -338,24 +339,19 @@ final class YktClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("vivo", forHTTPHeaderField: "brand")
+        // 与 course_helper 的雨课堂请求头保持逐字一致；多余的 sessionid/x-csrftoken 头不要加，
+        // 会话由 Cookie 头携带（URLSession 的 Cookie 存储负责）。
+        request.setValue("Android", forHTTPHeaderField: "user-agent")
+        request.setValue("google Pixel 9 Pro", forHTTPHeaderField: "brand")
+        request.setValue("", forHTTPHeaderField: "uuid")
         request.setValue("1610", forHTTPHeaderField: "buildnumber")
         request.setValue("client=app&tag=1.3.3&platform=Android", forHTTPHeaderField: "xtua")
         request.setValue("16", forHTTPHeaderField: "systemversion")
+        request.setValue("14624737", forHTTPHeaderField: "incremental")
+        request.setValue("application/json", forHTTPHeaderField: "accept")
         request.setValue("true", forHTTPHeaderField: "isphysicaldevice")
         request.setValue("ykt", forHTTPHeaderField: "xtbz")
         request.setValue("app", forHTTPHeaderField: "x-client")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if !state.sessionid.isEmpty {
-            request.setValue(state.sessionid, forHTTPHeaderField: "sessionid")
-        }
-        if let csrf = state.csrftoken, !csrf.isEmpty {
-            request.setValue(csrf, forHTTPHeaderField: "x-csrftoken")
-        }
-        if let uid = state.uid {
-            request.setValue(uid, forHTTPHeaderField: "x-uid")
-        }
         if classroom, let bearer {
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         }
@@ -365,11 +361,6 @@ final class YktClient {
         }
         return request
     }
-
-    private static let userAgent =
-        "Mozilla/5.0 (Linux; Android 16; V2352A Build/BP2A.250605.03; wv) AppleWebKit/537.36 "
-        + "(KHTML, like Gecko) Version/4.0 Chrome/153.0.8010.36 Mobile Safari/537.36 "
-        + "flutterApp Mobile flutterApp"
 
     private func text(_ value: Any?) -> String? {
         if let string = value as? String { return string.isEmpty ? nil : string }
